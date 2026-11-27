@@ -119,7 +119,7 @@ function contentToText(content) {
  * 只有拿不到 user 消息时（少见：magpie 的 classify/decide 这类调用）才退化成
  * 把整段对话拍平。
  */
-export function promptFromMessages(messages, { maxChars = 180_000 } = {}) {
+export function promptFromMessages(messages, { maxBytes = 1_000_000 } = {}) {
   const list = Array.isArray(messages) ? messages : []
   let picked = ""
   for (let i = list.length - 1; i >= 0; i--) {
@@ -139,7 +139,7 @@ export function promptFromMessages(messages, { maxChars = 180_000 } = {}) {
     }
     picked = flat.join("\n\n").trim()
   }
-  return truncate(picked, maxChars)
+  return truncate(picked, maxBytes)
 }
 
 /**
@@ -182,21 +182,110 @@ export function extensionOf(mimeType) {
 }
 
 /**
- * 截断：留头 60% + 尾 40%。
+ * 一段文本 JSON.stringify 之后占多少字节 —— POST 的 body 是 stringify 出来的，
+ * Today 单条 1 MiB 的 schema 上限量的就是这个口径：UTF-8 之外还要算转义
+ * （换行、制表、引号、反斜杠 ×2，控制字符和孤立代理项 ×6）。实测 2026-11-28：
+ * 950KB 的正文（≈237k token）服务端收下并整条读完，1000KB 起回 400 Invalid request。
+ */
+export function escapedBytes(text) {
+  const s = typeof text === "string" ? text : ""
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 0x20) { n += c === 0x0a || c === 0x09 ? 2 : 6; continue }
+    if (c === 0x22 || c === 0x5c) { n += 2; continue }
+    if (c < 0x80) { n += 1; continue }
+    if (c < 0x800) { n += 2; continue }
+    if (c >= 0xd800 && c < 0xdc00) {
+      // 星外平面成对出现时 JSON 原样保留，UTF-8 四字节；落单的写成 \udXXX 六字节
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next < 0xe000) { n += 4; i++; continue }
+      n += 6; continue
+    }
+    if (c >= 0xdc00 && c < 0xe000) { n += 6; continue }
+    n += 3
+  }
+  return n
+}
+
+/**
+ * 从 begin 向前收，最多再吃 budget 个转义字节，返回停下的下标（码点完整）。
+ */
+function cutForward(s, begin, budget) {
+  let bytes = 0
+  let i = begin
+  while (i < s.length) {
+    const c = s.charCodeAt(i)
+    let w, step = 1
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next < 0xe000) { w = 4; step = 2 }
+      else w = 6
+    } else if (c < 0x20) w = c === 0x0a || c === 0x09 ? 2 : 6
+    else if (c === 0x22 || c === 0x5c) w = 2
+    else if (c < 0x80) w = 1
+    else if (c < 0x800) w = 2
+    else if (c < 0xdc00 || c >= 0xe000) w = 3
+    else w = 6
+    if (bytes + w > budget) break
+    bytes += w
+    i += step
+  }
+  return i
+}
+
+/**
+ * 从 end 向后收，最多再吃 budget 个转义字节，返回停下的下标（码点完整）。
+ */
+function cutBackward(s, end, budget) {
+  let bytes = 0
+  let i = end
+  while (i > 0) {
+    let start = i - 1
+    const c = s.charCodeAt(start)
+    if (c >= 0xdc00 && c < 0xe000 && start > 0) {
+      const prev = s.charCodeAt(start - 1)
+      if (prev >= 0xd800 && prev < 0xdc00) start--
+    }
+    const u = s.codePointAt(start)
+    let w
+    if (u < 0x20) w = u === 0x0a || u === 0x09 ? 2 : 6
+    else if (u === 0x22 || u === 0x5c) w = 2
+    else if (u < 0x80) w = 1
+    else if (u < 0x800) w = 2
+    else if (u < 0x10000) w = u >= 0xd800 ? 6 : 3
+    else w = 4
+    if (bytes + w > budget) break
+    bytes += w
+    i = start
+  }
+  return i
+}
+
+/**
+ * 截断：按**转义字节**留头 60% + 尾 40%。
  *
  * 头留着是因为 agent 的 system prompt / 任务说明在前面，尾巴一般是当前这一步
- * 的指令 —— 中间的历史最不值钱。
+ * 的指令 —— 中间的历史最不值钱。上限跟着 Today 的 schema 走（单条消息 1 MiB），
+ * 不是字符数：老的 18 万字符上限把英文上下文压到了 4.5 万 token，只有声明窗口
+ * （200k）的四分之一，而上游实测读得下 23 万+（2026-11-28 的捞针测试）。
  */
-export function truncate(text, maxChars) {
+export function truncate(text, maxBytes) {
   const s = typeof text === "string" ? text : ""
-  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 180_000
-  if (s.length <= limit) return s
-  const head = Math.floor(limit * 0.6)
-  const tail = limit - head
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 1_000_000
+  if (escapedBytes(s) <= limit) return s
+  // 省略说明本身也占预算，先留出来；上限比它还小时按比例留，别把头尾算成负数
+  const reserve = Math.min(200, Math.floor(limit * 0.2))
+  const headBudget = Math.floor((limit - reserve) * 0.6)
+  const tailBudget = limit - reserve - headBudget
+  const headEnd = cutForward(s, 0, headBudget)
+  const tailStart = cutBackward(s, s.length, tailBudget)
+  const omitted = s.length - (headEnd + (s.length - tailStart))
+  if (omitted <= 0) return s // 切不出正数（几乎不可能）：原样交出去，chat 的 1 MiB 守门员兜底
   return (
-    s.slice(0, head) +
-    `\n\n…（上下文过长，中间 ${s.length - limit} 字符已省略）…\n\n` +
-    s.slice(-tail)
+    s.slice(0, headEnd) +
+    `\n\n…（上下文过长，中间 ${omitted} 字符已省略）…\n\n` +
+    s.slice(tailStart)
   )
 }
 

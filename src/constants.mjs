@@ -39,8 +39,12 @@ export const CLIENT_PLATFORM = "web"
 
 /** 单条消息追加的请求体上限（canonical message body ≤ 1 MiB，schema 里写死的） */
 export const BODY_LIMIT_BYTES = 1024 * 1024
-/** 提示词截断上限（字符）—— 留出 JSON 转义与 parts 包装的余量 */
-export const PROMPT_MAX_CHARS = 180_000
+/**
+ * 提示词截断上限（JSON 转义后的字节数，escapedBytes 口径）—— 1 MiB 里留出
+ * parts 包装、其余字段和 chat 的 1 MiB 守门员（-4096）的余量。
+ * 实测 2026-11-28：950KB 正文（≈237k token）服务端整条读完，1000KB 起 400。
+ */
+export const PROMPT_MAX_BYTES = 1_000_000
 
 /** 一条回复最长等多久 */
 export const CHAT_TIMEOUT_MS = 30 * 60_000

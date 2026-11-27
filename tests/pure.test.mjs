@@ -6,6 +6,7 @@ import { test } from "node:test"
 import {
   bodyForPrompt,
   cookieFromSetCookies,
+  escapedBytes,
   deltaOf,
   deviceIdFor,
   estimateTokens,
@@ -95,6 +96,37 @@ test("截断：留头 60% 与尾 40%，并写明省略了多少", () => {
   assert.match(out, /已省略/)
   assert.ok(out.startsWith("A"))
   assert.ok(out.endsWith("B"))
+})
+
+test("escapedBytes：按 JSON.stringify 后的口径量字节", () => {
+  assert.equal(escapedBytes("a\nb"), 4)   // 换行转义成两字节
+  assert.equal(escapedBytes('a"b'), 4)     // 引号转义
+  assert.equal(escapedBytes("中"), 3)      // UTF-8 三字节，不转义
+  assert.equal(escapedBytes("𝄞"), 4)       // 星外平面 4 字节，JSON 不转义
+  assert.equal(escapedBytes("a\\b"), 4)   // 反斜杠转义
+})
+
+test("截断按转义字节算：多字节文本不再被字符数卡死", () => {
+  // 60 万个汉字 ≈ 1.8 MB UTF-8；老的 18 万字符上限会砍掉七成
+  const text = "中".repeat(600_000)
+  const out = truncate(text, 1_000_000)
+  assert.ok(escapedBytes(out) <= 1_000_000, `escaped ${escapedBytes(out)} > limit`)
+  assert.ok(out.length > 300_000, `只留下 ${out.length} 字符，字节预算没吃满`)
+  assert.match(out, /已省略/)
+  assert.ok(out.startsWith("中") && out.endsWith("中"))
+})
+
+test("截断切在完整码点上，留下的部分字节不超预算", () => {
+  const text = "a中\"\n".repeat(200_000)
+  const out = truncate(text, 50_000)
+  assert.ok(escapedBytes(out) <= 50_000 + 200) // 200 是省略说明本身的预算
+  assert.ok(!out.includes("\uFFFD"), "切出了半个码点")
+  assert.match(out, /已省略/)
+})
+
+test("不超预算的文本原样通过，一个字节不动", () => {
+  const text = "x".repeat(900_000)
+  assert.equal(truncate(text, 1_000_000), text)
 })
 
 test("body 是 canonical 主聊形态：parts[0] 为 text", () => {

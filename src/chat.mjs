@@ -15,7 +15,7 @@
 // 图片/附件（要先 POST /v1/files 拿 fileRef，v1 没做）。
 
 import { randomUUID } from "node:crypto"
-import { CHAT_TIMEOUT_MS, PROMPT_MAX_CHARS } from "./constants.mjs"
+import { CHAT_TIMEOUT_MS, PROMPT_MAX_BYTES } from "./constants.mjs"
 import {
   ensureRegisteredDevice,
   fetchCapabilities,
@@ -181,7 +181,7 @@ export async function chatFetch({
   timer.unref?.()
   const signal = request?.signal ? anySignal([request.signal, controller.signal], controller) : controller.signal
 
-  const prompt = truncate(promptFromMessages(messages, { maxChars: PROMPT_MAX_CHARS }), PROMPT_MAX_CHARS)
+  const prompt = truncate(promptFromMessages(messages, { maxBytes: PROMPT_MAX_BYTES }), PROMPT_MAX_BYTES)
   const images = attachments ? attachmentsOf(lastUserContent(messages)) : []
   if (!prompt.trim() && images.length === 0) {
     return openAiError(400, "没有可发送的用户文本", { code: CODES.invalidRequest })
